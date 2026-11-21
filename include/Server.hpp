@@ -14,6 +14,7 @@
 #include <memory>
 
 #include "Conn.hpp"
+#include "Database.hpp"
 
 #define MAX_EVENTS 10
 
@@ -26,9 +27,10 @@ class Server
         struct epoll_event ev = {};
         struct epoll_event events[MAX_EVENTS] = {};
         std::vector<std::unique_ptr<Conn>> clients;
+        Database cmdHandler;
         
         
-        public:
+    public:
         void update_epoll(Conn &conn);
         void handle_write(Conn &conn);
         void handle_read(Conn &conn);
@@ -172,29 +174,6 @@ void Server::update_epoll(Conn &conn) {
 
 const size_t k_max_msg = 4096; 
 
-static void buf_append(Buffer *buf, const uint8_t *data, size_t len) {
-    if (buf->free_tail() < len) {
-        size_t sz = buf->size();
-
-        if (buf->free_tail() + buf->free_head() >= len) {
-            // Compact : décaler data vers le début
-            memmove(buf->storage.get(), buf->storage.get() + buf->data_begin, sz);
-        } else {
-            // Realloc : doubler la taille
-            size_t new_cap = std::max(buf->capacity * 2, buf->capacity + len);
-            auto new_storage = std::make_unique<uint8_t[]>(new_cap);
-            memcpy(new_storage.get(), buf->storage.get() + buf->data_begin, sz);
-            buf->storage = std::move(new_storage);  // ← RAII, delete auto
-            buf->capacity = new_cap;
-        }
-
-        buf->data_begin = 0;
-        buf->data_end = sz;
-    }
-    memcpy(buf->storage.get() + buf->data_end, data, len);
-    buf->data_end += len;
-}
-
 // remove from the front
 static void buf_consume(Buffer *buf, size_t n) {
     buf->data_begin += n;
@@ -205,42 +184,13 @@ static void buf_consume(Buffer *buf, size_t n) {
 }
 
 
-static bool try_one_request(Conn &conn) {
-    // 3. Try to parse the accumulated buffer.
-    // Protocol: message header
-    if (conn.incoming.size() < 4) {
-        return false;   // want read
-    }
-    uint32_t len = 0;
-    memcpy(&len, conn.incoming.data(), 4);
-    if (len > k_max_msg) {  // protocol error
-        conn.want_close = true;
-        return false;   // want close
-    }
-    // Protocol: message body
-    if (4 + len > conn.incoming.size()) {
-        return false;   // want read
-    }
-    const uint8_t *request = conn.incoming.data() + 4;
-    // 4. Process the parsed message.
-    // ...
-    // generate the response (echo)
-    buf_append(&conn.outgoing, (const uint8_t *)&len, 4);
-    buf_append(&conn.outgoing, request, len);
-    // 5. Remove the message from `Conn::incoming`.
-    buf_consume(&conn.incoming, 4 + len);
-    return true;        // success
-}
-
 // =========================
-
-// checer les erreurs
 void Server::handle_read(Conn &conn) {
     while (true) {
         uint8_t buf[64 * 1024];
         ssize_t rv = read(conn.fd, buf, sizeof(buf));
         if (rv > 0) {
-            buf_append(&conn.incoming, buf, (size_t)rv);
+            Buffer::buf_append(conn.incoming, buf, (size_t)rv);
         } else if (rv == 0) {
             conn.want_close = true;
             return;
@@ -254,11 +204,11 @@ void Server::handle_read(Conn &conn) {
         }
     }
 
-    while (try_one_request(conn)) {}
+    while (cmdHandler.execute(conn));
 
-        if (conn.outgoing.size() > 0 && !conn.want_write) {
-            conn.want_write = true;
-        update_epoll(conn);  // ✅ active EPOLLOUT
+    if (conn.outgoing.size() > 0 && !conn.want_write) {
+        conn.want_write = true;
+        update_epoll(conn);
     }
 }
 

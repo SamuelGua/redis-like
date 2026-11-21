@@ -1,5 +1,5 @@
 CXX      := g++
-CXXFLAGS := -std=c++17 -Iinclude -g \
+CXXFLAGS := -std=c++17 -Iinclude -O3\
             -Wall -Wextra -Werror \
             -Wshadow \
             -Wpedantic -Wnon-virtual-dtor \
@@ -7,7 +7,7 @@ CXXFLAGS := -std=c++17 -Iinclude -g \
             -Wnull-dereference 
 
 CC       := gcc
-CFLAGS   := -Wall -Wextra -Werror -g
+CFLAGS   := -Wall -Wextra -Werror -O3
 
 SANFLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
 
