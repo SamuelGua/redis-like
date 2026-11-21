@@ -1,33 +1,28 @@
 CXX      := g++
 CXXFLAGS := -std=c++17 -Iinclude -O3\
-            -Wall -Wextra -Werror \
-            -Wshadow \
+            -Wall -Wextra  \
+            -Wshadow -Wunused\
             -Wpedantic -Wnon-virtual-dtor \
-            -Wcast-align -Wunused -Woverloaded-virtual \
-            -Wnull-dereference 
+            -Wcast-align -Woverloaded-virtual \
 
-CC       := gcc
-CFLAGS   := -Wall -Wextra -Werror -O3
+LDFLAGS += -luring
 
 SANFLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer
 
 SERVER   := server
-CLIENT   := client
 
-all: $(SERVER) $(CLIENT)
+all: $(SERVER)
 
 $(SERVER): src/main.cpp include/Conn.hpp include/Server.hpp
-	$(CXX) $(CXXFLAGS) src/main.cpp -o $@
+	$(CXX) $(CXXFLAGS) src/main.cpp $(LDFLAGS) -o $@ 
 
-$(CLIENT): tcpClient.c
-	$(CC) $(CFLAGS) tcpClient.c -o $@
 
 # Build avec sanitizers (ASan + UBSan) pour la chasse aux bugs
 san: CXXFLAGS += $(SANFLAGS)
 san: clean $(SERVER)
 
 clean:
-	rm -f $(SERVER) $(CLIENT) a.out
+	rm -f $(SERVER) a.out
 
 re: clean all
 

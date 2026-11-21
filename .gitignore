@@ -1,3 +1,7 @@
 # Binaires du projet
 server
 client
+bench
+trace.log
+*.o
+*.log

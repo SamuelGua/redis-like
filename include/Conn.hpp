@@ -62,6 +62,7 @@ struct Conn {
 
     Buffer incoming;
     Buffer outgoing;
+    uint8_t read_buf[64 * 1024];
 
     explicit Conn(int connfd) : fd(connfd) {}
     Conn(const Conn&) = delete;

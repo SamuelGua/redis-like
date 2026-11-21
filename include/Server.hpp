@@ -10,13 +10,20 @@
 #include <iostream>
 #include <fcntl.h>
 #include <vector>
-#include <sys/epoll.h>
 #include <memory>
+#include <liburing.h>
+
 
 #include "Conn.hpp"
 #include "Database.hpp"
 
-#define MAX_EVENTS 10
+
+enum class OpType { ACCEPT, READ, WRITE, CLOSE};
+
+struct IoRequest {
+    OpType type;
+    Conn *conn;
+};
 
 class Server
 {
@@ -24,24 +31,18 @@ class Server
         int epfd = -1;
         int sockfd = -1;
         struct sockaddr_in addr = {};
-        struct epoll_event ev = {};
-        struct epoll_event events[MAX_EVENTS] = {};
-        std::vector<std::unique_ptr<Conn>> clients;
         Database cmdHandler;
         
-        
-    public:
-        void update_epoll(Conn &conn);
-        void handle_write(Conn &conn);
-        void handle_read(Conn &conn);
-        
+        public:
         Server();
         ~Server();
         
-        int get_epfd() { return epfd; }
-        int get_sockfd() { return sockfd; }
-        struct epoll_event *get_events() { return events; }
-        uint32_t get_event(int number) { return events[number].events; }
+        struct io_uring ring;        
+        std::vector<std::unique_ptr<Conn>> clients;
+        void submit_accept();
+        void submit_read(Conn &conn);
+        void submit_write(Conn &conn);
+        bool excute(Conn &conn) { return cmdHandler.execute(conn); }
 
         Conn *get_client(int fd) {
             if (fd < 0 || (size_t)fd >= clients.size()) return nullptr;
@@ -62,7 +63,6 @@ class Server
         struct sockaddr_in  &get_addr() { return addr; }
 
         void new_connection();
-        void handle_events(int c_fd, uint32_t c_ev);
         
         static void fd_set_nonblock(int fd);
     };
@@ -95,18 +95,11 @@ Server::Server()
         exit(EXIT_FAILURE);
     }
 
-    epfd = epoll_create1(0);
-    if (epfd == -1) {
-        perror("epoll_create1");
+    if (io_uring_queue_init(256, &ring, 0) < 0) {
+        perror("io_uring_queue_init");
         exit(EXIT_FAILURE);
     }
 
-    ev.events = EPOLLIN | EPOLLET;
-    ev.data.fd = sockfd;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, sockfd, &ev) == -1) {
-        perror("epoll_ctl: listen_sock");
-        exit(EXIT_FAILURE);
-    }
 }
 
 Server::~Server()
@@ -114,128 +107,40 @@ Server::~Server()
 }
 
 void Server::new_connection() {
-    while(true) {
-        socklen_t addrlen = sizeof(addr);
-        int conn_sock = accept(sockfd, reinterpret_cast<struct sockaddr *>(&addr), &addrlen);
-        if (conn_sock == -1) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;  // queue vide
-            perror("accept");
-            break;
-        }
-        fd_set_nonblock(conn_sock);
-        ev.events = EPOLLIN | EPOLLET;
-        ev.data.fd = conn_sock;
-        if (epoll_ctl(epfd, EPOLL_CTL_ADD, conn_sock, &ev) == -1) {
-            perror("epoll_ctl: ADD");
-            close(conn_sock);
-            continue;
-        }
-        if ((size_t)conn_sock >= clients.size()) {
-            clients.resize(conn_sock + 1);
-        }
-        clients[conn_sock] = std::make_unique<struct Conn>(conn_sock);
-        clients[conn_sock]->want_read = true;
-    }
-}
 
-void Server::handle_events(int c_fd, uint32_t c_ev) {
-    Conn *conn_ptr = clients[c_fd].get();
-    if (!conn_ptr) {
-        return;
-    }
-
-    Conn &conn = *conn_ptr;
-
-    if (c_ev & EPOLLIN) {
-        handle_read(conn);
-    }
-    if (c_ev & EPOLLOUT) {
-        handle_write(conn);
-    }
-    
-    if (conn.want_close) {
-        close(conn.fd);
-        clients[conn.fd].reset();
-    }
-}
-
-void Server::update_epoll(Conn &conn) {
-    struct epoll_event ev_config{};
-    ev_config.events = EPOLLET | EPOLLRDHUP;
-    if (conn.want_read)  ev_config.events |= EPOLLIN;
-    if (conn.want_write) ev_config.events |= EPOLLOUT;
-    ev_config.data.fd = conn.fd;
-    if (epoll_ctl(epfd, EPOLL_CTL_MOD, conn.fd, &ev_config) == -1) {
-        perror("epoll_ctl MOD");
-    }
-}
-
-// =========================
-
-const size_t k_max_msg = 4096; 
-
-// remove from the front
-static void buf_consume(Buffer *buf, size_t n) {
-    buf->data_begin += n;
-    if (buf->data_begin == buf->data_end) {
-        buf->data_begin = 0;
-        buf->data_end = 0;
-    }
-}
-
-
-// =========================
-void Server::handle_read(Conn &conn) {
-    while (true) {
-        uint8_t buf[64 * 1024];
-        ssize_t rv = read(conn.fd, buf, sizeof(buf));
-        if (rv > 0) {
-            Buffer::buf_append(conn.incoming, buf, (size_t)rv);
-        } else if (rv == 0) {
-            conn.want_close = true;
-            return;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            break;  // tout lu
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            conn.want_close = true;
-            return;
-        }
-    }
-
-    while (cmdHandler.execute(conn));
-
-    if (conn.outgoing.size() > 0 && !conn.want_write) {
-        conn.want_write = true;
-        update_epoll(conn);
-    }
-}
-
-void Server::handle_write(Conn &conn) {
-    while (conn.outgoing.size() > 0) {
-        ssize_t rv = write(conn.fd, conn.outgoing.data(), conn.outgoing.size());
-        if (rv > 0) {
-            buf_consume(&conn.outgoing, (size_t)rv);
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return;  // réessayera au prochain EPOLLOUT
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            conn.want_close = true;
-            return;
-        }
-    }
-    // Tout envoyé → désactive EPOLLOUT
-    if (conn.want_write) {
-        conn.want_write = false;
-        update_epoll(conn);
-    }
 }
 
 void Server::fd_set_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+
+void Server::submit_accept() {
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    IoRequest *req = new IoRequest{OpType::ACCEPT, nullptr};
+
+    io_uring_prep_accept(sqe, sockfd, nullptr, nullptr, 0);
+    io_uring_sqe_set_data(sqe, req);
+    io_uring_submit(&ring);
+}
+
+void Server::submit_read(Conn &conn) {
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    IoRequest *req = new IoRequest{OpType::READ, &conn};
+
+    io_uring_prep_recv(sqe, conn.fd, conn.read_buf, sizeof(conn.read_buf), 0);
+    io_uring_sqe_set_data(sqe, req);
+    io_uring_submit(&ring);
+}
+
+void Server::submit_write(Conn &conn) {
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    IoRequest *req = new IoRequest{OpType::WRITE, &conn};
+
+    io_uring_prep_send(sqe, conn.fd, conn.outgoing.data(), conn.outgoing.size(), 0);
+    io_uring_sqe_set_data(sqe, req);
+    io_uring_submit(&ring);
 }
 
 #endif 
