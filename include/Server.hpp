@@ -43,6 +43,7 @@ class Server
         void submit_read(Conn &conn);
         void submit_write(Conn &conn);
         bool excute(Conn &conn) { return cmdHandler.execute(conn); }
+        struct io_uring_sqe *get_sqe();
 
         Conn *get_client(int fd) {
             if (fd < 0 || (size_t)fd >= clients.size()) return nullptr;
@@ -117,30 +118,36 @@ void Server::fd_set_nonblock(int fd) {
 
 
 void Server::submit_accept() {
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    struct io_uring_sqe *sqe = get_sqe();
     IoRequest *req = new IoRequest{OpType::ACCEPT, nullptr};
 
     io_uring_prep_accept(sqe, sockfd, nullptr, nullptr, 0);
     io_uring_sqe_set_data(sqe, req);
-    io_uring_submit(&ring);
 }
 
 void Server::submit_read(Conn &conn) {
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    struct io_uring_sqe *sqe = get_sqe();
     IoRequest *req = new IoRequest{OpType::READ, &conn};
 
     io_uring_prep_recv(sqe, conn.fd, conn.read_buf, sizeof(conn.read_buf), 0);
     io_uring_sqe_set_data(sqe, req);
-    io_uring_submit(&ring);
 }
 
 void Server::submit_write(Conn &conn) {
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    struct io_uring_sqe *sqe = get_sqe();
     IoRequest *req = new IoRequest{OpType::WRITE, &conn};
 
     io_uring_prep_send(sqe, conn.fd, conn.outgoing.data(), conn.outgoing.size(), 0);
     io_uring_sqe_set_data(sqe, req);
-    io_uring_submit(&ring);
+}
+
+struct io_uring_sqe *Server::get_sqe() {
+    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    if (!sqe) {
+        io_uring_submit(&ring);
+        sqe = io_uring_get_sqe(&ring);
+    }
+    return sqe;
 }
 
 #endif 
